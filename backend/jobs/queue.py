@@ -174,13 +174,36 @@ def run_pipeline(job_id: str, project_id: str, opts: dict | None = None) -> None
             _t0 = time.perf_counter()
             from ..video.face_tracker import track_faces
             from ..video.frame_extractor import audio_energy_profile, extract_frames
+            from ..video.proxy import analysis_proxy
             from ..video.scene_detector import detect_scenes
 
-            scenes = detect_scenes(video_path)
-            frames = extract_frames(video_path, pdir / "frames",
+            # Teeno video passes (scenes/frames/faces) ek chhote 480p
+            # proxy par chalao — original 1080p par yehi kaam 1-ghante
+            # ke video ko ghanton me badal deta tha (user report
+            # 2026-12-05: 1-2 ghante atka raha). In teeno ko sirf
+            # timestamps aur normalized face-centres chahiye, isliye
+            # results par koi farak nahi padta. Har step par progress
+            # bhi update karo — pehle poori stage 5% par atki dikhti
+            # thi, chaahe kaam chal raha ho.
+            proxy = analysis_proxy(video_path, pdir)
+            av = str(proxy) if proxy else video_path
+            if proxy:
+                progress.update_job(job_id, stage="analysing_video", progress=8,
+                                    message="Chhota analysis copy (proxy) ready — scenes dhoondh raha hoon…")
+            scenes = detect_scenes(av)
+            progress.update_job(job_id, stage="analysing_video", progress=35,
+                                message=f"{len(scenes)} scenes mile — frames nikaal raha hoon…")
+            frames = extract_frames(av, pdir / "frames",
                                     scene_times=[s["start"] for s in scenes])
+            progress.update_job(job_id, stage="analysing_video", progress=60,
+                                message="Audio energy profile bana raha hoon…")
             energy = audio_energy_profile(video_path)
-            faces = track_faces(video_path, duration=duration)
+            progress.update_job(job_id, stage="analysing_video", progress=75,
+                                message="Faces track kar raha hoon…")
+            faces = track_faces(av, duration=duration,
+                                progress_cb=lambda p, m: progress.update_job(
+                                    job_id, stage="analysing_video",
+                                    progress=75 + p * 0.25, message=m))
             analysis = {"scenes": scenes, "frames": frames, "audio_energy": energy, "face_track": faces}
             _el = time.perf_counter() - _t0
             print(f"[pipeline] video analysis took {_el:.1f}s", flush=True)
@@ -297,6 +320,10 @@ def _cleanup_source_after_render(project: dict, project_id: str) -> str:
     try:
         mb = p.stat().st_size / 1048576
         p.unlink()
+        try:  # analysis proxy bhi ab bekaar hai — saath saaf karo
+            (pm.project_dir(project_id) / "proxy_480.mp4").unlink(missing_ok=True)
+        except Exception:
+            pass
         meta = dict(project.get("meta") or {})
         meta["source_deleted"] = True
         pm.update_project(project_id, video_path=None, meta=meta)

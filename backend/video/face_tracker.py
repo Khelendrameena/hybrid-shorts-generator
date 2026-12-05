@@ -21,7 +21,7 @@ def _cascade():
 
 
 def track_faces(video_path: str | Path, sample_interval: float = 2.0,
-                duration: float | None = None) -> list[dict]:
+                duration: float | None = None, progress_cb=None) -> list[dict]:
     try:
         import cv2  # type: ignore
     except Exception:
@@ -38,12 +38,20 @@ def track_faces(video_path: str | Path, sample_interval: float = 2.0,
     out: list[dict] = []
     last_center = None
     t = 0.0
+    total_steps = max(1, int(dur / sample_interval)) if dur else 0
+    step = 0
     while t < dur:
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok, frame = cap.read()
         if not ok or frame is None:
             t += sample_interval
             continue
+        step += 1
+        if frame.shape[1] > 854:  # bade frame ko detection se pehle chhota karo
+            import cv2 as _cv2  # noqa: F811 — local alias for clarity
+
+            scale = 854 / frame.shape[1]
+            frame = _cv2.resize(frame, (854, int(frame.shape[0] * scale)))
         h, w = frame.shape[:2]
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(48, 48))
@@ -63,6 +71,9 @@ def track_faces(video_path: str | Path, sample_interval: float = 2.0,
                         "center_x": last_center[0] if last_center else 0.5,
                         "center_y": last_center[1] if last_center else 0.5,
                         "face_w": 0.0, "face_h": 0.0})
+        if progress_cb and total_steps and step % max(1, total_steps // 20) == 0:
+            progress_cb(step / total_steps * 100.0,
+                        f"Faces track ho rahe hain… {step}/{total_steps}")
         t += sample_interval
     cap.release()
     return out

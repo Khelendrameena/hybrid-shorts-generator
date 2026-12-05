@@ -23,7 +23,7 @@ def detect_scenes(video_path: str | Path, threshold: float = 27.0) -> list[dict]
         pass
     # Fallback: ffmpeg scene filter
     times: list[float] = []
-    cmd = ["ffmpeg", "-i", str(video_path), "-filter:v", "select='gt(scene,0.4)',showinfo",
+    cmd = ["ffmpeg", "-i", str(video_path), "-filter:v", "scale=320:-2,select='gt(scene,0.4)',showinfo",
            "-f", "null", "-"]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
