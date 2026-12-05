@@ -75,6 +75,10 @@ class Settings:
     whisper_model: str = str(_get("whisper", "model", "WHISPER_MODEL", "small"))
     whisper_device: str = str(_get("whisper", "device", "WHISPER_DEVICE", "auto"))
     whisper_compute_type: str = str(_get("whisper", "compute_type", "WHISPER_COMPUTE_TYPE", "default"))
+    # GPU par batched inference: wahi model, wahi settings — sirf audio
+    # chunks parallel decode hote hain, isliye tez. Fail ho to code
+    # apne aap sequential path par gir jata hai (whisper_engine).
+    whisper_batched: bool = str(_get("whisper", "batched", "WHISPER_BATCHED", "true")).lower() in ("1", "true", "yes")
 
     # Clips / scoring
     max_clips: int = _i("scoring", "max_clips", "MAX_CLIPS", 10)
@@ -92,6 +96,10 @@ class Settings:
     # fit = poora frame 9:16 canvas ke andar, khaali jagah blurred bg se bharti
     # hai (kuch cut nahi hota). crop = full-bleed 9:16 crop (sides kat sakte hain).
     frame_mode: str = str(_get("render", "frame_mode", "RENDER_FRAME_MODE", "fit"))
+    # Render safal hote hi source video delete — disk par sirf Shorts
+    # rahen (user demand 2026-12-05). Band karna ho to env
+    # DELETE_SOURCE_AFTER_RENDER=false.
+    delete_source_after_render: bool = str(_get("render", "delete_source_after_render", "DELETE_SOURCE_AFTER_RENDER", "true")).lower() in ("1", "true", "yes")
     # Captions + Short ki text (title/hook) kis bhasha me jayein:
     # auto (video ki asli bhasha) | hindi (Devanagari) | english | hinglish (Roman)
     caption_language: str = str(_get("render", "caption_language", "CAPTION_LANGUAGE", "auto"))

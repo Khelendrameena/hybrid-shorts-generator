@@ -182,8 +182,16 @@ class WhisperEngine:
             audio_input = _decode_audio_ffmpeg(media_path)
         except Exception:
             audio_input = str(media_path)
+        # GPU par batched inference: wahi model, wahi beam/VAD settings —
+        # sirf audio ke chunks parallel decode hote hain (2-4x tez).
+        # _consume khud sequential path par gir jata hai agar batching
+        # kisi wajah se fail ho, isliye ye sirf ek speed koshish hai,
+        # accuracy ka sawaal hi nahi.
+        _batched = bool(settings.whisper_batched
+                        and getattr(self, "_device", "cpu") == "cuda")
         try:
-            segments, info = self._consume(model, audio_input, lang, progress_cb)
+            segments, info = self._consume(model, audio_input, lang, progress_cb,
+                                           batched=_batched)
         except RuntimeError as exc:
             # CUDA can still fail at encode time (missing cuBLAS/cuDNN) even
             # when model construction succeeded — retry once on CPU instead
@@ -213,14 +221,32 @@ class WhisperEngine:
         self.unload()  # free VRAM for Laya next
         return result
 
-    def _consume(self, model, audio_input, lang, progress_cb):
+    def _consume(self, model, audio_input, lang, progress_cb, batched: bool = False):
         """Run one transcription pass and materialize all segments (the
-        generator is lazy — CUDA errors surface here, during iteration)."""
-        segments_iter, info = model.transcribe(
-            audio_input, language=lang, beam_size=3,  # 5→3: ~30% faster on CPU, negligible quality change
-            word_timestamps=True, vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-        )
+        generator is lazy — CUDA errors surface here, during iteration).
+
+        batched=True (sirf CUDA par) Faster-Whisper ki
+        BatchedInferencePipeline use karta hai — same model, same
+        beam/VAD/word-timestamp settings, sirf decode parallel hota
+        hai. Batching kisi bhi wajah se fail ho (VRAM, version) to
+        poori pass sequential tareeke se dobara chalti hai: nateeja
+        wahi, sirf dheere. Isliye callers ko iski chinta nahi karni."""
+        _kw = dict(language=lang, beam_size=3,  # 5→3: ~30% faster on CPU, negligible quality change
+                   word_timestamps=True, vad_filter=True,
+                   vad_parameters={"min_silence_duration_ms": 500})
+        if batched:
+            try:
+                from faster_whisper import BatchedInferencePipeline
+
+                pipe = BatchedInferencePipeline(model=model)
+                segments_iter, info = pipe.transcribe(audio_input, batch_size=4, **_kw)
+                return self._materialize(segments_iter, info, progress_cb), info
+            except Exception:
+                pass  # sequential fallback neeche — wahi settings, wahi model
+        segments_iter, info = model.transcribe(audio_input, **_kw)
+        return self._materialize(segments_iter, info, progress_cb), info
+
+    def _materialize(self, segments_iter, info, progress_cb):
         duration = float(info.duration or 0)
         segments: list[dict] = []
         turn = 0
@@ -243,7 +269,7 @@ class WhisperEngine:
             prev_end = float(seg.end)
             if progress_cb and duration:
                 progress_cb(min(99.0, seg.end / duration * 100.0), f"Transcribing… {int(seg.end)}s / {int(duration)}s")
-        return segments, info
+        return segments
 
 
 def load_transcript(project_dir_path: str | Path) -> dict | None:

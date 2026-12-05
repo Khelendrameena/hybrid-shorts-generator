@@ -37,35 +37,22 @@ def run_pipeline(job_id: str, project_id: str, opts: dict | None = None) -> None
     ckpt: dict = job.get("checkpoint") or {}
 
     try:
-        # ---- source ------------------------------------------------------
+        # ---- transcript: captions pehle, phir audio-first Whisper ---------
+        # YouTube captions ke liye video file ki zaroorat hi nahi, isliye
+        # wo check download se PEHLE hota hai. Captions na milein to purana
+        # flow pehle poora video (100-500 MB) download karke PHIR Whisper
+        # chalata tha — download aur transcribe ek ke baad ek. Ab sirf
+        # AUDIO (~1 MB/min) download karke Whisper chalao, aur video usi
+        # beech background thread me download karo: network aur GPU alag
+        # resources hain, dono ka kaam overlap ho jata hai. Accuracy par
+        # koi farak nahi — Whisper ko hamesha sirf audio hi sunna hota
+        # hai. (user demand 2026-12-05: bina-captions videos me
+        # transcript bahut slow tha, downloading samet.)
         video_path = project.get("video_path")
-        if project["source_type"] == "youtube" and not video_path:
-            progress.update_job(job_id, stage="downloading", progress=0, message="Downloading from YouTube…")
-            from ..video.downloader import download_youtube
-
-            video_path = str(download_youtube(project["source_ref"], project_id,
-                                              progress_cb=_cb(job_id, "downloading")))
-            pm.update_project(project_id, video_path=video_path)
-        if not video_path or not Path(video_path).exists():
-            raise RuntimeError("Source video missing — upload a file or provide a YouTube URL")
-
-        # ---- probe ---------------------------------------------------------
-        progress.update_job(job_id, stage="probing", progress=2, message="Reading video metadata…")
-        from ..video.metadata import probe
-
-        meta = probe(video_path)
-        if not meta.get("valid"):
-            raise RuntimeError(f"Invalid/corrupted video: {meta.get('error') or 'no video stream'}")
-        if not meta.get("has_audio"):
-            raise RuntimeError("Video has no audio stream — nothing to transcribe")
-        duration = float(meta["duration"])
-        pm.update_project(project_id, duration=duration, status="processing",
-                          meta={**(project.get("meta") or {}), "video": meta})
-
-        # ---- transcribe (checkpointed) -------------------------------------
         transcript = None
         tpath = pdir / "transcript.json"
-        if ckpt.get("transcript_done") and tpath.exists():
+        _restored = bool(ckpt.get("transcript_done") and tpath.exists())
+        if _restored:
             transcript = json.loads(tpath.read_text(encoding="utf-8"))
             progress.update_job(job_id, stage="transcribing", progress=100, message="Transcript restored from checkpoint")
         else:
@@ -89,18 +76,91 @@ def run_pipeline(job_id: str, project_id: str, opts: dict | None = None) -> None
                     progress.update_job(job_id, stage="transcribing", progress=100,
                                         message=f"YouTube captions se transcript mila — {_el:.0f}s me, "
                                                 f"Whisper skip (bahut time bacha)")
-            if transcript is None:
+            if transcript is None and project["source_type"] == "youtube" and not video_path:
+                # Captions nahi mile: audio-first + video background me.
+                from ..video.downloader import download_youtube, download_youtube_audio
+
+                progress.update_job(job_id, stage="downloading", progress=0,
+                                    message="Sirf audio download kar raha hoon (transcript ke liye) — "
+                                            "video background me ayega…")
+                audio_path = download_youtube_audio(project["source_ref"], project_id,
+                                                    progress_cb=_cb(job_id, "downloading"))
+                _dl: dict = {}
+
+                def _video_bg():
+                    try:
+                        _dl["path"] = str(download_youtube(project["source_ref"], project_id))
+                    except Exception as e:  # join ke baad uthaya jayega
+                        _dl["error"] = e
+
+                _th = threading.Thread(target=_video_bg, daemon=True)
+                _th.start()
                 progress.update_job(job_id, stage="transcribing", progress=0,
-                                    message="Captions nahi mile — Faster-Whisper se transcribe kar raha hoon…")
+                                    message="Faster-Whisper se transcribe kar raha hoon "
+                                            "(video background me download ho raha hai)…")
                 from ..transcription.whisper_engine import WhisperEngine
 
                 transcript = WhisperEngine().transcribe(
-                    video_path, pdir, language=opts.get("language") or settings.default_language,
+                    audio_path, pdir, language=opts.get("language") or settings.default_language,
                     progress_cb=_cb(job_id, "transcribing"))
                 _el = time.perf_counter() - _t0
-                print(f"[pipeline] transcribe took {_el:.1f}s (device={transcript.get('device')})", flush=True)
+                print(f"[pipeline] transcribe (audio-first) took {_el:.1f}s "
+                      f"(device={transcript.get('device')})", flush=True)
                 progress.update_job(job_id,
                                     message=f"Transcribed in {_el:.0f}s on {transcript.get('device', 'cpu')}")
+                while _th.is_alive():
+                    if progress.is_cancelled(job_id):
+                        raise InterruptedError("Cancelled by user")
+                    progress.update_job(job_id, stage="downloading", progress=95,
+                                        message="Transcript ready hai — video download ka wait kar raha hoon…")
+                    _th.join(timeout=1.0)
+                if "error" in _dl:
+                    raise RuntimeError(f"Video download fail ho gaya: {_dl['error']}")
+                video_path = _dl["path"]
+                pm.update_project(project_id, video_path=video_path)
+                try:
+                    audio_path.unlink(missing_ok=True)  # audio sirf transcript ke liye tha
+                except Exception:
+                    pass
+            if project["source_type"] == "youtube" and not video_path:
+                # Transcript pehle se hai (checkpoint/captions) — ab video lao.
+                progress.update_job(job_id, stage="downloading", progress=0, message="Downloading from YouTube…")
+                from ..video.downloader import download_youtube
+
+                video_path = str(download_youtube(project["source_ref"], project_id,
+                                                  progress_cb=_cb(job_id, "downloading")))
+                pm.update_project(project_id, video_path=video_path)
+
+        # ---- source pakka + probe -------------------------------------------
+        if not video_path or not Path(video_path).exists():
+            raise RuntimeError("Source video missing — upload a file or provide a YouTube URL")
+        progress.update_job(job_id, stage="probing", progress=2, message="Reading video metadata…")
+        from ..video.metadata import probe
+
+        meta = probe(video_path)
+        if not meta.get("valid"):
+            raise RuntimeError(f"Invalid/corrupted video: {meta.get('error') or 'no video stream'}")
+        if not meta.get("has_audio"):
+            raise RuntimeError("Video has no audio stream — nothing to transcribe")
+        duration = float(meta["duration"])
+        pm.update_project(project_id, duration=duration, status="processing",
+                          meta={**(project.get("meta") or {}), "video": meta})
+
+        # ---- Whisper: local file / forced-whisper bacha hua case ------------
+        if transcript is None:
+            _t0 = time.perf_counter()
+            progress.update_job(job_id, stage="transcribing", progress=0,
+                                message="Faster-Whisper se transcribe kar raha hoon…")
+            from ..transcription.whisper_engine import WhisperEngine
+
+            transcript = WhisperEngine().transcribe(
+                video_path, pdir, language=opts.get("language") or settings.default_language,
+                progress_cb=_cb(job_id, "transcribing"))
+            _el = time.perf_counter() - _t0
+            print(f"[pipeline] transcribe took {_el:.1f}s (device={transcript.get('device')})", flush=True)
+            progress.update_job(job_id,
+                                message=f"Transcribed in {_el:.0f}s on {transcript.get('device', 'cpu')}")
+        if not _restored:
             pm.save_transcript_ref(project_id, str(tpath), str(pdir / "transcript.srt"), transcript["language"])
             pm.update_project(project_id, language=transcript["language"])
             progress.update_job(job_id, checkpoint={"transcript_done": True})
@@ -219,6 +279,32 @@ def start_job(project_id: str, opts: dict | None = None) -> dict:
     return job
 
 
+def _cleanup_source_after_render(project: dict, project_id: str) -> str:
+    """Render safal hone ke baad source video delete karo — disk par
+    sirf Shorts/Reels rahen (user demand 2026-12-05). Local import ki
+    file ka sirf project-folder wala COPY delete hota hai; user ki
+    original file hamesha safe rehti hai (save_upload copy banata
+    hai). Delete fail ho jaye to render ko fail mat karo — khaali
+    note lauta do."""
+    if not settings.delete_source_after_render:
+        return ""
+    src = project.get("video_path")
+    if not src:
+        return ""
+    p = Path(src)
+    if not p.exists():
+        return ""
+    try:
+        mb = p.stat().st_size / 1048576
+        p.unlink()
+        meta = dict(project.get("meta") or {})
+        meta["source_deleted"] = True
+        pm.update_project(project_id, video_path=None, meta=meta)
+        return f" Source video delete kar diya ({mb:.0f} MB bacha) — ab disk par sirf Shorts hain."
+    except Exception:
+        return ""
+
+
 def render_all_approved(job_id: str, project_id: str) -> None:
     """Render stage for approved clips (separate job action from the Editor)."""
     from ..rendering.ffmpeg_engine import render_clip
@@ -227,6 +313,16 @@ def render_all_approved(job_id: str, project_id: str) -> None:
 
     project = pm.get_project(project_id)
     pdir = pm.project_dir(project_id)
+    if not project.get("video_path") or not Path(project["video_path"]).exists():
+        if (project.get("meta") or {}).get("source_deleted"):
+            progress.update_job(job_id, stage="failed",
+                                error="Source video render ke baad auto-delete ho chuka hai — dobara "
+                                      "render chahiye to naya project bana kar video phir se process "
+                                      "karo. (Disk par sirf Shorts save rehte hain — yahi setting hai.)")
+        else:
+            progress.update_job(job_id, stage="failed",
+                                error="Source video missing hai — project ko phir se process karo.")
+        return
     transcript = load_transcript(pdir) or {"segments": []}
     analysis_path = pdir / "analysis.json"
     analysis = json.loads(analysis_path.read_text(encoding="utf-8")) if analysis_path.exists() else {}
@@ -268,8 +364,9 @@ def render_all_approved(job_id: str, project_id: str) -> None:
             pm.update_clip(c["id"], status="rendered", output_path=str(out))
             progress.update_job(job_id, stage="rendering", progress=(i + 1) / total * 100.0,
                                 message=f"Rendered {i + 1}/{total}")
+        _note = _cleanup_source_after_render(project, project_id)
         progress.update_job(job_id, stage="done", progress=100,
-                            message=f"{len(clips)} Short(s) rendered — Editor/Export page par preview + download milega. Files: {pdir / 'renders'}")
+                            message=f"{len(clips)} Short(s) rendered — Editor/Export page par preview + download milega. Files: {pdir / 'renders'}{_note}")
     except InterruptedError:
         progress.update_job(job_id, stage="cancelled", message="Render cancelled")
     except Exception as e:

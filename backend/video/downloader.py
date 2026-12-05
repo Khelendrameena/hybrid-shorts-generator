@@ -26,6 +26,45 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:120] or "video.mp4"
 
 
+def _progress_hook(progress_cb):
+    def hook(d):
+        if progress_cb and d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes", 0)
+            if total:
+                progress_cb(done / total * 100.0, f"Downloading… {done//1048576} MB / {total//1048576} MB")
+
+    return hook
+
+
+def _speed_opts() -> dict:
+    """Download tez karne wale yt-dlp options.
+
+    YouTube ek connection ko throttle karta hai — aria2c machine par
+    ho to 16 parallel connections se wahi file kai guna tez aati hai.
+    aria2c na ho to chup-chaap skip (koi hard dependency nahi).
+    DASH fragments ke liye bhi parallel download on rakho."""
+    opts: dict = {"concurrent_fragment_downloads": 4}
+    if shutil.which("aria2c"):
+        opts["external_downloader"] = "aria2c"
+        opts["external_downloader_args"] = {
+            "aria2c": ["-x", "16", "-s", "16", "-k", "1M", "--file-allocation=none"]}
+    return opts
+
+
+def _base_opts(out_tmpl: str, progress_cb) -> dict:
+    return {
+        "outtmpl": out_tmpl,
+        "progress_hooks": [_progress_hook(progress_cb)],
+        "noplaylist": True,
+        "retries": 3,
+        "socket_timeout": 30,
+        "quiet": True,
+        "no_warnings": True,
+        **_speed_opts(),
+    }
+
+
 def download_youtube(url: str, project_id: str, progress_cb=None) -> Path:
     """Raises ValueError on invalid URL, RuntimeError on download failure."""
     if not validate_youtube_url(url):
@@ -38,24 +77,11 @@ def download_youtube(url: str, project_id: str, progress_cb=None) -> Path:
     out_dir = project_dir(project_id)
     out_tmpl = str(out_dir / "source_%(title).80s.%(ext)s")
 
-    def hook(d):
-        if progress_cb and d.get("status") == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            done = d.get("downloaded_bytes", 0)
-            if total:
-                progress_cb(done / total * 100.0, f"Downloading… {done//1048576} MB / {total//1048576} MB")
-
     opts = {
         # Best single file <=1080p to keep disk/VRAM pipeline light; merge to mp4.
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
         "merge_output_format": "mp4",
-        "outtmpl": out_tmpl,
-        "progress_hooks": [hook],
-        "noplaylist": True,
-        "retries": 3,
-        "socket_timeout": 30,
-        "quiet": True,
-        "no_warnings": True,
+        **_base_opts(out_tmpl, progress_cb),
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -72,6 +98,43 @@ def download_youtube(url: str, project_id: str, progress_cb=None) -> Path:
             path = cands[0]
     if progress_cb:
         progress_cb(100.0, "Download complete")
+    return path
+
+
+def download_youtube_audio(url: str, project_id: str, progress_cb=None) -> Path:
+    """Sirf audio track download karo — transcription ke liye.
+
+    Poora video 100-500 MB ka hota hai, audio sirf ~1 MB/min. Jab
+    YouTube captions na milein to Whisper ko poore video ka wait hi
+    nahi karna padta: audio seconds-me aa jata hai, transcription
+    shuru ho jati hai, aur video usi beech background me download
+    hota rehta hai (jobs/queue.py). Accuracy par koi farak nahi —
+    Whisper ko hamesha sirf audio hi sunna hota hai."""
+    if not validate_youtube_url(url):
+        raise ValueError("Invalid YouTube URL")
+    try:
+        import yt_dlp  # type: ignore
+    except ImportError as e:
+        raise RuntimeError("yt-dlp is not installed — run: pip install yt-dlp") from e
+
+    out_dir = project_dir(project_id)
+    out_tmpl = str(out_dir / "audio_%(title).80s.%(ext)s")
+    opts = {
+        "format": "ba[ext=m4a]/ba/bestaudio",
+        **_base_opts(out_tmpl, progress_cb),
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if not info:
+            raise RuntimeError("Could not fetch this video (unavailable/private?)")
+        path = Path(ydl.prepare_filename(info))
+        if not path.exists():
+            cands = sorted(out_dir.glob("audio_*"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if not cands:
+                raise RuntimeError("Audio download finished but output file not found")
+            path = cands[0]
+    if progress_cb:
+        progress_cb(100.0, "Audio download complete")
     return path
 
 
