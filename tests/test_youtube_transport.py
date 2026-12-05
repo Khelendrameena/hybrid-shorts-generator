@@ -27,6 +27,24 @@ def test_authorized_http_builds_with_timeout():
     assert timeout == 60
 
 
+def test_authorized_http_excludes_308_from_redirect_codes():
+    """Regression (2026-12-05): custom transport 308 ko redirect
+    samajhta tha, isliye resumable upload pehle chunk (8 MB) ke baad
+    Google ke "308 Resume Incomplete" par RedirectMissingLocation
+    phenk kar marr jata tha. googleapiclient ka apna build_http()
+    308 ko redirect codes se hatata hai — hamara transport bhi
+    hataye, ye test wahi pakadta hai."""
+    pytest.importorskip("google_auth_httplib2")
+    pytest.importorskip("httplib2")
+
+    from backend.upload.youtube import _authorized_http
+
+    http = _authorized_http(Mock())
+    inner = getattr(http, "http", None)
+    assert inner is not None
+    assert 308 not in inner.redirect_codes
+
+
 def test_youtube_client_constructs_without_transport_module(monkeypatch):
     pytest.importorskip("googleapiclient.discovery")
 

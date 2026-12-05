@@ -86,6 +86,19 @@ def _authorized_http(creds):
     import httplib2
 
     http = httplib2.Http(timeout=60)
+    # 308 redirect NAHI hai — resumable upload me Google har chunk ke
+    # baad "308 Resume Incomplete" (bina Location header ke) bhejta
+    # hai, jise googleapiclient khud sambhalta hai. googleapiclient ka
+    # apna build_http() 308 ko httplib2 ke redirect codes se hata kar
+    # rakhta hai; upar wala custom transport banate waqt ye step reh
+    # gaya tha, isliye httplib2 pehle hi chunk par
+    # "Redirected but the response is missing a Location: header"
+    # phenk kar upload maar deta tha (user report 2026-12-05 — file
+    # 8 MB se badi ho to upload hamesha pehle chunk par fail).
+    try:
+        http.redirect_codes = http.redirect_codes - {308}
+    except AttributeError:
+        pass
     try:
         import google_auth_httplib2
         return google_auth_httplib2.AuthorizedHttp(creds, http=http)
