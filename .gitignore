@@ -16,3 +16,4 @@ frontend/.next/
 client_secret*.json
 yt_token.json
 .hybrid-shorts/
+*.tsbuildinfo
