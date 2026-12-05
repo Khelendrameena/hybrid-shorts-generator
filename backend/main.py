@@ -27,6 +27,11 @@ init_db()  # at import too, so TestClient / serverless imports work identically
 def _startup():
     init_db()
     mark_interrupted_jobs()
+    # Auto mode ka scheduler — setting OFF ho to thread chup-chaap
+    # sirf ghadi dekhta rehta hai, kuch chalata nahi.
+    from .automation.scheduler import start_scheduler
+
+    start_scheduler()
 
 
 @app.get("/")

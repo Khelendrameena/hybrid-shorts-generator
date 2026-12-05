@@ -37,6 +37,68 @@ class ClipPatch(BaseModel):
     metadata: dict | None = None
 
 
+class AutomationIn(BaseModel):
+    enabled: bool | None = None
+    daily_time: str | None = None
+    sources: list[str] | None = None
+    uploads_per_day: int | None = None
+
+
+@router.get("/automation")
+def get_automation():
+    """Auto mode ki setting + aakhri run ka status (Settings page ke liye)."""
+    from ..automation import store as auto_store
+    from ..automation.runner import is_running
+
+    return {**auto_store.load(), "running": is_running()}
+
+
+@router.post("/automation")
+def update_automation(body: AutomationIn):
+    import re as _re
+
+    from ..automation import store as auto_store
+    from ..automation.runner import is_running
+    from ..video.downloader import validate_youtube_url
+
+    cfg = auto_store.load()
+    if body.enabled is not None:
+        cfg["enabled"] = bool(body.enabled)
+    if body.daily_time is not None:
+        t = body.daily_time.strip()
+        if not _re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
+            raise HTTPException(400, "Time HH:MM format me do (jaise 11:00)")
+        cfg["daily_time"] = t
+    if body.sources is not None:
+        srcs = []
+        for s in body.sources:
+            s = (s or "").strip()
+            if not s:
+                continue
+            if not validate_youtube_url(s):
+                raise HTTPException(400, f"Ye YouTube URL nahi lagta: {s}")
+            srcs.append(s)
+        cfg["sources"] = srcs
+    if body.uploads_per_day is not None:
+        cfg["uploads_per_day"] = max(1, min(5, int(body.uploads_per_day)))
+    auto_store.save(cfg)
+    return {**cfg, "running": is_running()}
+
+
+@router.post("/automation/run-now")
+def automation_run_now():
+    """Aaj ka auto run abhi chalao (schedule ka wait kiye bina) —
+    test karne ke liye. Asal run background thread me hota hai."""
+    import threading
+
+    from ..automation.runner import is_running, run_daily
+
+    if is_running():
+        return {"started": False, "reason": "Ek auto run pehle se chal raha hai"}
+    threading.Thread(target=run_daily, kwargs={"force": True}, daemon=True).start()
+    return {"started": True}
+
+
 class SettingsIn(BaseModel):
     ollama_model: str | None = None
     ollama_url: str | None = None
@@ -348,9 +410,10 @@ def _upload_worker(cid: str, title: str, description: str,
 
 @router.post("/clips/{cid}/upload")
 def upload_clip(cid: str):
-    """Manual YouTube upload — sirf Editor ke ⬆ button se chalti hai.
-    Upload kahin bhi AUTO nahi hota (na render ke baad, na schedule par):
-    user jis clip ka button dabayega, sirf wahi clip jayegi.
+    """Manual YouTube upload — Editor ke ⬆ button se chalti hai.
+    (Auto mode ON ho to scheduler bhi roz yahi worker use karke
+    best clip upload karta hai — wo user ki 2026-12-05 ki demand par
+    bana hai; usse pehle upload sirf manual tha.)
     Asal upload background thread me hota hai; ye route turant
     {"status": "uploading"} lauta deti hai aur progress clip ke
     metadata.upload me milti rehti hai."""
