@@ -34,13 +34,34 @@ def is_configured() -> bool:
 
 
 def _credentials():
-    """Saved token load karo; expire ho gaya ho to refresh + re-save."""
+    """Saved token load karo; expire ho gaya ho to refresh + re-save.
+
+    Refresh token hi marr gaya ho (invalid_grant) to raw Google error
+    ki jagah saaf message do. Wajah: Google Cloud OAuth app jab tak
+    "Testing" mode me rehta hai, uske refresh token sirf 7 din chalte
+    hain — uske baad har upload pehle step par hi fail hota hai aur
+    video YouTube tak jaata hi nahi (user report 2026-12-05: UI me
+    sirf "invalid_grant: Bad Request" dikha, samajh nahi aaya karna
+    kya hai). Asli fix user ke haath me hai: OAuth consent screen ko
+    "In production" publish karna + ek baar dobara login."""
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
     creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
     if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except RefreshError as exc:
+            raise RuntimeError(
+                "YouTube login expire ho gaya hai — dobara login karo. "
+                "WSL terminal me chalao: .venv/bin/python "
+                "scripts/youtube_auth.py --client-secret "
+                "<tumhari client_secret.json file>. Aur ye dobara na "
+                "ho, iske liye Google Cloud Console me OAuth consent "
+                "screen ko 'In production' publish kar do (Testing "
+                "mode ke token sirf 7 din chalte hain). "
+                f"Google ka error: {exc}") from exc
         with open(TOKEN_PATH, "w") as f:
             f.write(creds.to_json())
     return creds
